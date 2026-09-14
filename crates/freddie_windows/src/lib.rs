@@ -305,15 +305,17 @@ fn writes_for(from: Frame, to: Frame) -> Writes {
 }
 
 /// Move and resize one window. See [`writes_for`].
+///
+/// The target size is always written after the move. `from` can still be the pre-placement
+/// frame (the settle has not committed), and skipping the size write then leaves a small
+/// window sitting at the target origin.
 fn set_frame(window: AXUIElementRef, from: Frame, to: Frame) {
-    let Writes { shrink, grow } = writes_for(from, to);
+    let Writes { shrink, .. } = writes_for(from, to);
     if let Some(extent) = shrink {
         set_attribute::<Size>(window, CGSize::new(extent.width, extent.height));
     }
     set_attribute::<Position>(window, CGPoint::new(to.x, to.y));
-    if let Some(extent) = grow {
-        set_attribute::<Size>(window, CGSize::new(extent.width, extent.height));
-    }
+    set_attribute::<Size>(window, CGSize::new(to.width, to.height));
 }
 
 // ---- observation ----
@@ -544,7 +546,8 @@ impl Watcher {
                 continue;
             };
             std::thread::spawn(move || {
-                set_frame(element.raw(), placement.from, placement.to);
+                let from = frame_of(placement.window).unwrap_or(placement.from);
+                set_frame(element.raw(), from, placement.to);
                 tracing::debug!(?placement, "set a window's frame");
             });
         }
