@@ -1,6 +1,6 @@
-//! A macOS menu-bar status item with a single Quit entry.
+//! A macOS menu-bar status item.
 //!
-//! Call [`show`] on the main thread after `NSApp` is initialized
+//! Call [`show`] or [`show_with_items`] on the main thread after `NSApp` is initialized
 //! (`freddie_main_loop::init_menu_bar_app`). The returned [`MenuBar`] is `!Send`; dropping
 //! it removes the icon.
 
@@ -36,6 +36,21 @@ impl MenuBar {
     }
 }
 
+/// One labeled action in the status item's menu.
+pub struct MenuEntry {
+    title: &'static str,
+    on_select: Box<dyn Fn() + Send + Sync + 'static>,
+}
+
+impl MenuEntry {
+    pub fn new(title: &'static str, on_select: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            title,
+            on_select: Box::new(on_select),
+        }
+    }
+}
+
 /// Show a menu-bar status item with a single Quit entry.
 ///
 /// The menu handler is process-global, so a second `MenuBar` replaces the first one's.
@@ -49,11 +64,29 @@ pub fn show(
     icon: IconKind<'_>,
     on_quit: impl Fn() + Send + Sync + 'static,
 ) -> Result<MenuBar, Box<dyn std::error::Error + Send + Sync>> {
-    let quit = MenuItem::new("Quit", true, None);
-    let quit_id = quit.id().clone();
+    show_with_items(tooltip, icon, [MenuEntry::new("Quit", on_quit)])
+}
 
+/// Show a menu-bar status item whose menu is `items`, in order.
+///
+/// The menu handler is process-global, so a second `MenuBar` replaces the first one's.
+/// Each entry's handler runs on the main thread when the user chooses it.
+///
+/// # Errors
+///
+/// If the icon, the menu, or the status item cannot be created.
+pub fn show_with_items(
+    tooltip: &str,
+    icon: IconKind<'_>,
+    items: impl IntoIterator<Item = MenuEntry>,
+) -> Result<MenuBar, Box<dyn std::error::Error + Send + Sync>> {
     let menu = Menu::new();
-    menu.append(&quit)?;
+    let mut handlers = Vec::new();
+    for entry in items {
+        let item = MenuItem::new(entry.title, true, None);
+        handlers.push((item.id().clone(), entry.on_select));
+        menu.append(&item)?;
+    }
 
     let (png, as_template) = match icon {
         IconKind::Template(png) => (png, true),
@@ -69,8 +102,8 @@ pub fn show(
 
     // muda delivers menu events through one global handler, on the main thread.
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-        if event.id == quit_id {
-            on_quit();
+        if let Some((_, on_select)) = handlers.iter().find(|(id, _)| *id == event.id) {
+            on_select();
         }
     }));
 
