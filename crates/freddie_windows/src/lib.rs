@@ -305,6 +305,9 @@ fn writes_for(from: Frame, to: Frame) -> Writes {
 }
 
 /// Move and resize one window. See [`writes_for`].
+///
+/// With neither a shrink nor a grow, `to`'s size is still written after the move: `from` is the
+/// consumer's last report, and the window may have been resized since.
 fn set_frame(window: AXUIElementRef, from: Frame, to: Frame) {
     let Writes { shrink, grow } = writes_for(from, to);
     if let Some(extent) = shrink {
@@ -313,6 +316,8 @@ fn set_frame(window: AXUIElementRef, from: Frame, to: Frame) {
     set_attribute::<Position>(window, CGPoint::new(to.x, to.y));
     if let Some(extent) = grow {
         set_attribute::<Size>(window, CGSize::new(extent.width, extent.height));
+    } else if shrink.is_none() {
+        set_attribute::<Size>(window, CGSize::new(to.width, to.height));
     }
 }
 
@@ -807,9 +812,10 @@ mod tests {
         );
     }
 
-    // A frame that is already the right size is one write, and it is the move.
+    // A frame that is already the right size needs neither a shrink nor a grow; `set_frame` writes
+    // the move and then `to`'s size.
     #[test]
-    fn an_unchanged_size_is_only_a_move() {
+    fn an_unchanged_size_needs_neither_a_shrink_nor_a_grow() {
         let to = Frame {
             x: 0.0,
             y: 0.0,
