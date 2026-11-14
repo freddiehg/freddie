@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
@@ -14,10 +15,11 @@ use std::sync::mpsc::Receiver;
 use accessibility_sys::{
     AXError, AXIsProcessTrusted, AXObserverRef, AXUIElementCopyAttributeValue,
     AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetAttributeValue, AXValueCreate,
-    AXValueType, kAXFocusedWindowAttribute, kAXFocusedWindowChangedNotification,
-    kAXPositionAttribute, kAXSizeAttribute, kAXUIElementDestroyedNotification, kAXValueTypeCGPoint,
-    kAXValueTypeCGSize, kAXWindowCreatedNotification, kAXWindowMovedNotification,
-    kAXWindowResizedNotification, kAXWindowsAttribute, pid_t,
+    AXValueType, kAXApplicationActivatedNotification, kAXFocusedWindowAttribute,
+    kAXFocusedWindowChangedNotification, kAXPositionAttribute, kAXSizeAttribute,
+    kAXUIElementDestroyedNotification, kAXValueTypeCGPoint, kAXValueTypeCGSize,
+    kAXWindowCreatedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification,
+    kAXWindowsAttribute, pid_t,
 };
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef, TCFType};
@@ -391,9 +393,16 @@ unsafe extern "C" fn on_notification(
     // Comparisons rather than match arms: these constants are lowercase, and a lowercase
     // path in a pattern binds rather than matches the moment it stops resolving.
     if name == kAXWindowCreatedNotification {
-        observe_window(&state, observer, pid, refcon, element);
-        if let Some(window) = window_id(element) {
+        if let Some(window) = observe_window(&state, observer, pid, refcon, element) {
             state.report(WindowChange::Opened(window));
+        }
+    } else if name == kAXApplicationActivatedNotification {
+        // `kAXWindows` lists only the windows on screen, so a native tab that was not selected
+        // when its app was first seen is observed here, once its app comes forward with it.
+        for window in app_windows(element) {
+            if let Some(window) = observe_window(&state, observer, pid, refcon, window.raw()) {
+                state.report(WindowChange::Opened(window));
+            }
         }
     } else if name == kAXWindowMovedNotification || name == kAXWindowResizedNotification {
         if let Some(window) = window_id(element) {
@@ -410,11 +419,17 @@ unsafe extern "C" fn on_notification(
             state.report(WindowChange::Closed(window));
         }
     } else if name == kAXFocusedWindowChangedNotification {
+        // `element` is the window that gained focus: a tab switched to is first seen here.
+        if let Some(window) = observe_window(&state, observer, pid, refcon, element) {
+            state.report(WindowChange::Opened(window));
+        }
         state.report(WindowChange::FocusChanged(pid));
     }
 }
 
-/// Record a window and subscribe to its moves and resizes. Nothing is announced here.
+/// Record a window and subscribe to its moves and resizes. Nothing is announced here; the
+/// caller reports the returned id. `None` for an element with no id, and for a window
+/// already recorded.
 /// Destroy is registered on the app element: a window-element registration for
 /// `kAXUIElementDestroyed` returns success and never fires.
 fn observe_window(
@@ -423,18 +438,18 @@ fn observe_window(
     pid: Pid,
     refcon: *mut c_void,
     element: AXUIElementRef,
-) {
-    let Some(window) = window_id(element) else {
-        return;
+) -> Option<WindowId> {
+    let window = window_id(element)?;
+    let mut table = state.elements.borrow_mut();
+    let Entry::Vacant(slot) = table.entry(window) else {
+        return None;
     };
 
     // SAFETY: `element` is live; retaining it makes the `Owned` below a +1 reference, which
     // is what `Element` releases on drop.
     #[expect(unsafe_code)]
     let retained = unsafe { CFRetain(element.cast()) };
-    let Some(owned) = Owned::new(retained) else {
-        return;
-    };
+    let owned = Owned::new(retained)?;
 
     for notification in [kAXWindowMovedNotification, kAXWindowResizedNotification] {
         // SAFETY: `observer` and `element` are live, and `refcon` is the boxed registration
@@ -445,13 +460,11 @@ fn observe_window(
         }
     }
 
-    state.elements.borrow_mut().insert(
-        window,
-        Watched {
-            element: Element(owned),
-            pid,
-        },
-    );
+    slot.insert(Watched {
+        element: Element(owned),
+        pid,
+    });
+    Some(window)
 }
 
 fn app_windows(app: AXUIElementRef) -> Vec<Element> {
@@ -598,6 +611,7 @@ pub fn watch(
             },
             move |seen: &AppSeen, refcon| {
                 for notification in [
+                    kAXApplicationActivatedNotification,
                     kAXFocusedWindowChangedNotification,
                     kAXWindowCreatedNotification,
                     // On the app element, not on each window: a window-element registration
