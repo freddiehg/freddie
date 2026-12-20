@@ -176,7 +176,8 @@ fn read_pid(path: &Path) -> Option<Pid> {
 
 /// Claim `path` for this process, or report that another process holds it.
 ///
-/// `try_lock` rather than `lock`: a second instance is refused immediately.
+/// Acquisition waits for concurrent probes or PID publication to finish.
+/// It never waits for a running instance to exit.
 /// Failing to write the pid fails the acquire, so an instance always has a pid.
 ///
 /// # Errors
@@ -184,6 +185,10 @@ fn read_pid(path: &Path) -> Option<Pid> {
 /// [`LockError::AlreadyRunning`] when another process holds the lock,
 /// [`LockError::Unavailable`] when the file cannot be created, opened, locked, or written.
 pub fn acquire_at(path: &Path) -> Result<Instance, LockError> {
+    // A shared probe would make the exclusive try_lock fail even with
+    // no daemon running. Keep probes out until the new pid is readable.
+    let gate = open(&path.with_added_extension("gate"))?;
+    gate.lock().map_err(LockError::Unavailable)?;
     let file = lock_exclusive(path)?;
     record_pid(&pid_path(path)).map_err(LockError::Unavailable)?;
     Ok(Instance { _file: file })
@@ -206,6 +211,8 @@ pub fn holder(app: &str) -> Result<Held, LockError> {
 ///
 /// [`LockError::Unavailable`] when the file cannot be created, opened, or locked.
 pub fn holder_at(path: &Path) -> Result<Held, LockError> {
+    let gate = open(&path.with_added_extension("gate"))?;
+    gate.lock_shared().map_err(LockError::Unavailable)?;
     match lock_shared(path) {
         Ok(_probe) => Ok(Held::Free),
         Err(LockError::AlreadyRunning(_)) => {
