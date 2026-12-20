@@ -54,11 +54,28 @@ pub trait App {
     /// Be the daemon. Called with the lock held and logging initialized. Returning drops the lock.
     fn run_daemon(id: &Self::Id, args: &Self::DaemonArgs);
 
+    /// Wait for the application to be ready after acquisition or adoption.
+    /// By default, ownership alone is sufficient.
+    ///
+    /// # Errors
+    ///
+    /// The application failed to initialize or the expected daemon exited.
+    fn wait_until_ready(
+        _instance: &Instance,
+        _pid: freddie_single_instance::Pid,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
+
     /// Ask the running daemon to quit. Windows only.
     ///
     /// Unix `stop` without `--force` is SIGTERM. Windows has none: `taskkill` without `/F`
     /// posts `WM_CLOSE`, which a daemon with no window never sees. Takes [`Instance`], not
     /// [`Id`](Self::Id): `stop` has already resolved the daemon.
+    ///
+    /// # Errors
+    ///
+    /// The daemon could not receive the shutdown request.
     #[cfg(windows)]
     fn ask_to_quit(_instance: &Instance) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Err("graceful stop is not yet available on Windows; use --force".into())
@@ -84,6 +101,10 @@ pub fn init_client_logging(instance: &Instance) {
 pub fn run_lifecycle_verb<TApp: App>(verb: Verb<TApp>, matches: &ArgMatches) -> ExitCode {
     let instance = match TApp::instance(verb.id()) {
         Ok(instance) => instance,
+        Err(e) if matches!(&verb, Verb::Daemon(args) if args.startup_lock.is_some()) => {
+            let _ = daemon::Startup::Failed(e.to_string()).send();
+            return ExitCode::FAILURE;
+        }
         // No log yet: its path comes from the instance this failed to produce. A bad id is a
         // clap parse error.
         Err(e) => clap::Error::raw(ErrorKind::ValueValidation, format!("{e}\n")).exit(),
@@ -107,10 +128,7 @@ fn run_verb_on<TApp: App>(verb: Verb<TApp>, instance: &Instance, typed: TypedArg
             },
         ),
         Verb::Stop(args) => client::stop::<TApp>(instance, args.force),
-        Verb::Daemon(args) => {
-            daemon::run_in_foreground::<TApp>(instance, &args);
-            ExitCode::SUCCESS
-        }
+        Verb::Daemon(args) => daemon::run_in_foreground::<TApp>(instance, &args),
     }
 }
 

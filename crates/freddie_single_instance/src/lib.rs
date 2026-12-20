@@ -2,12 +2,12 @@
 //!
 //! [`acquire`] takes an exclusive lock on a file under [`lock_path`]. The lock belongs
 //! to the open file description, so the kernel drops it when the holder dies. The pid
-//! lives in a sibling file: a mandatory lock (Windows) refuses reads of the bytes it
-//! covers. The pid is read only when the lock is refused, so a pid of a process that
-//! has since died is never reported.
+//! lives in a sibling file because Windows denies other handles access to
+//! exclusively locked bytes. The pid file stays locked during acquisition
+//! and publication so a probe observes both together.
 
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -120,7 +120,7 @@ pub fn acquire(app: &str) -> Result<Instance, LockError> {
 
 /// Open `path`, creating the parent directory if it is missing.
 /// Read and write: some platforms want the handle to carry the access the lock grants.
-/// `truncate(false)`: this file is a lock target, never written.
+/// The pid must survive opening the file until we know who owns the lock.
 fn open(path: &Path) -> Result<File, LockError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(LockError::Unavailable)?;
@@ -134,49 +134,50 @@ fn open(path: &Path) -> Result<File, LockError> {
         .map_err(LockError::Unavailable)
 }
 
-fn locked(path: &Path, result: Result<(), std::fs::TryLockError>) -> Result<(), LockError> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(std::fs::TryLockError::WouldBlock) => Err(LockError::AlreadyRunning(path.to_owned())),
-        Err(std::fs::TryLockError::Error(e)) => Err(LockError::Unavailable(e)),
-    }
+fn waiters(path: &Path) -> Result<File, LockError> {
+    open(&path.with_extension("lock.waiters"))
 }
 
 fn lock_exclusive(path: &Path) -> Result<File, LockError> {
     let file = open(path)?;
+    // A live owner must be refused before waiting for its release waiters.
+    // The shared claim keeps older daemons out while those waiters drain.
+    locked(path, file.try_lock_shared())?;
+    let waiters = waiters(path)?;
+    waiters.lock().map_err(LockError::Unavailable)?;
+    file.unlock().map_err(LockError::Unavailable)?;
+    // Older clients can still take the lock during the conversion.
     locked(path, file.try_lock())?;
     Ok(file)
 }
 
-/// Shared rather than exclusive so two probes do not refuse each other. An exclusive
-/// probe would report a dead pid from an earlier run as live.
-fn lock_shared(path: &Path) -> Result<File, LockError> {
-    let file = open(path)?;
-    locked(path, file.try_lock_shared())?;
-    Ok(file)
+fn locked(path: &Path, result: Result<(), TryLockError>) -> Result<(), LockError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(LockError::AlreadyRunning(path.to_owned())),
+        Err(TryLockError::Error(e)) => Err(LockError::Unavailable(e)),
+    }
 }
 
-/// Write this process's pid into the sibling file.
-/// `truncate(true)`: a shorter pid written over a longer one would leave trailing digits.
-fn record_pid(path: &Path) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+fn record_pid(mut file: &File) -> io::Result<()> {
+    file.set_len(0)?;
     file.write_all(std::process::id().to_string().as_bytes())?;
     file.flush()
 }
 
-fn read_pid(path: &Path) -> Option<Pid> {
+fn read_pid(mut file: &File) -> Result<Held, LockError> {
     let mut text = String::new();
-    File::open(path).ok()?.read_to_string(&mut text).ok()?;
-    text.trim().parse().ok().map(Pid)
+    file.read_to_string(&mut text)
+        .map_err(LockError::Unavailable)?;
+    Ok(text
+        .trim()
+        .parse()
+        .map_or(Held::Unnamed, |pid| Held::By(Pid(pid))))
 }
 
 /// Claim `path` for this process, or report that another process holds it.
 ///
-/// `try_lock` rather than `lock`: a second instance is refused immediately.
+/// Acquisition waits for probes and release waiters, and refuses a live owner.
 /// Failing to write the pid fails the acquire, so an instance always has a pid.
 ///
 /// # Errors
@@ -184,8 +185,10 @@ fn read_pid(path: &Path) -> Option<Pid> {
 /// [`LockError::AlreadyRunning`] when another process holds the lock,
 /// [`LockError::Unavailable`] when the file cannot be created, opened, locked, or written.
 pub fn acquire_at(path: &Path) -> Result<Instance, LockError> {
+    let pid = open(&pid_path(path))?;
+    pid.lock().map_err(LockError::Unavailable)?;
     let file = lock_exclusive(path)?;
-    record_pid(&pid_path(path)).map_err(LockError::Unavailable)?;
+    record_pid(&pid).map_err(LockError::Unavailable)?;
     Ok(Instance { _file: file })
 }
 
@@ -206,11 +209,12 @@ pub fn holder(app: &str) -> Result<Held, LockError> {
 ///
 /// [`LockError::Unavailable`] when the file cannot be created, opened, or locked.
 pub fn holder_at(path: &Path) -> Result<Held, LockError> {
-    match lock_shared(path) {
-        Ok(_probe) => Ok(Held::Free),
-        Err(LockError::AlreadyRunning(_)) => {
-            Ok(read_pid(&pid_path(path)).map_or(Held::Unnamed, Held::By))
-        }
+    let pid = open(&pid_path(path))?;
+    pid.lock_shared().map_err(LockError::Unavailable)?;
+    let file = open(path)?;
+    match locked(path, file.try_lock_shared()) {
+        Ok(()) => Ok(Held::Free),
+        Err(LockError::AlreadyRunning(_)) => read_pid(&pid),
         Err(e) => Err(e),
     }
 }
@@ -232,6 +236,8 @@ pub fn await_free(app: &str) -> Result<(), LockError> {
 ///
 /// [`LockError::Unavailable`] when the file cannot be created, opened, or locked.
 pub fn await_free_at(path: &Path) -> Result<(), LockError> {
+    let waiters = waiters(path)?;
+    waiters.lock_shared().map_err(LockError::Unavailable)?;
     let file = open(path)?;
     file.lock_shared().map_err(LockError::Unavailable)
 }

@@ -48,6 +48,10 @@ impl<TApp: App> Verb<TApp> {
 /// Which daemon to be, and the app's own daemon flags.
 #[derive(clap::Args, Debug)]
 pub struct DaemonVerbArgs<I: clap::Args, F: clap::Args> {
+    /// A spawning parent expects the result for this lock on the stdout pipe.
+    #[arg(long, hide = true)]
+    pub startup_lock: Option<std::path::PathBuf>,
+
     #[command(flatten)]
     pub id: I,
 

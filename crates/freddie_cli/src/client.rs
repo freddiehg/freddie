@@ -1,4 +1,4 @@
-//! The client verbs. They probe the single-instance lock; they do not take it.
+//! The client lifecycle verbs.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -11,27 +11,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use freddie_single_instance::{Held, LockError, Pid};
 use tracing::{Level, debug, info, warn};
 
+use crate::daemon::Startup;
 use crate::stdio_inherit::IsolateParentStdio;
 use crate::{App, DAEMON_VERB, Instance, TypedArgs};
 
-const POLL: Duration = Duration::from_millis(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long to wait out [`Held::Unnamed`]. The window is a `set_len` and a `write_all` on
-/// an already-open file; a holder still anonymous after this is not going to name itself.
-const PID_TIMEOUT: Duration = Duration::from_millis(100);
-
-enum Target {
-    NotRunning,
-    Running(Pid),
-    Anonymous,
-}
 
 #[derive(Clone, Copy, Debug)]
 enum Signal {
@@ -100,10 +90,10 @@ impl fmt::Display for Failure {
 /// Ask the running daemon to go, and wait for it to let go of the lock.
 /// `Ok(None)` is nothing to stop, not a failure. Reports facts; the verb words the outcome.
 fn stop_daemon<TApp: App>(instance: &Instance, signal: Signal) -> Result<Option<Pid>, Failure> {
-    let pid = match find_daemon(instance) {
-        Ok(Target::Running(pid)) => pid,
-        Ok(Target::NotRunning) => return Ok(None),
-        Ok(Target::Anonymous) => {
+    let pid = match freddie_single_instance::holder_at(instance.lock_file()) {
+        Ok(Held::By(pid)) => pid,
+        Ok(Held::Free) => return Ok(None),
+        Ok(Held::Unnamed) => {
             debug!("the lock is held by a holder that recorded no pid");
             return Err(Failure::Anonymous(instance.lock_file().to_owned()));
         }
@@ -175,14 +165,18 @@ pub(crate) fn stop<TApp: App>(instance: &Instance, force: bool) -> ExitCode {
 
 enum Running {
     Adopted(Pid),
-    AdoptedUnnamed,
     Started(Pid),
 }
 
 enum NotStarted {
     Unreadable(LockError),
     Unspawnable(io::Error),
-    Silent(Pid),
+    NoOwner,
+    Unnamed,
+    Reply(io::Error),
+    Failed(String),
+    TimedOut(Pid),
+    NotReady(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl fmt::Display for NotStarted {
@@ -190,57 +184,99 @@ impl fmt::Display for NotStarted {
         match self {
             Self::Unreadable(e) => write!(f, "{e}"),
             Self::Unspawnable(e) => write!(f, "could not start the daemon: {e}"),
-            Self::Silent(pid) => write!(
+            Self::NoOwner => f.write_str("the other daemon exited during startup"),
+            Self::Unnamed => f.write_str("the daemon holds the lock without a readable pid"),
+            Self::Reply(e) => write!(f, "could not read the daemon's startup reply: {e}"),
+            Self::Failed(message) => f.write_str(message),
+            Self::TimedOut(pid) => write!(
                 f,
-                "the daemon (pid {pid}) started and stopped without taking the lock"
+                "daemon {pid} did not report startup within {START_TIMEOUT:?}"
             ),
+            Self::NotReady(e) => write!(f, "{e}"),
         }
     }
 }
 
-/// Make sure a daemon is running. Two `start`s can both see [`Held::Free`] and both spawn;
-/// the lock refuses one of them. Reports facts; the verb words the outcome.
+fn owner(instance: &Instance) -> Result<Option<Pid>, NotStarted> {
+    match freddie_single_instance::holder_at(instance.lock_file())
+        .map_err(NotStarted::Unreadable)?
+    {
+        Held::By(pid) => Ok(Some(pid)),
+        Held::Free => Ok(None),
+        Held::Unnamed => Err(NotStarted::Unnamed),
+    }
+}
+
 fn ensure_started<TApp: App>(
     instance: &Instance,
     typed: TypedArgs<'_>,
 ) -> Result<Running, NotStarted> {
-    match freddie_single_instance::holder_at(instance.lock_file()) {
-        Ok(Held::By(pid)) => return Ok(Running::Adopted(pid)),
-        Ok(Held::Unnamed) => return Ok(Running::AdoptedUnnamed),
-        Ok(Held::Free) => {}
-        Err(error) => {
-            debug!(%error, "could not read the lock");
-            return Err(NotStarted::Unreadable(error));
-        }
-    }
-    let pid = spawn_daemon::<TApp>(typed).map_err(|error| {
-        debug!(%error, "could not spawn the daemon");
-        NotStarted::Unspawnable(error)
-    })?;
+    let running = match owner(instance)? {
+        Some(pid) => Running::Adopted(pid),
+        None => spawn_daemon::<TApp>(instance, typed)?,
+    };
+    let (Running::Started(pid) | Running::Adopted(pid)) = running;
+    TApp::wait_until_ready(instance, pid).map_err(NotStarted::NotReady)?;
+    Ok(running)
+}
+
+fn spawn_daemon<TApp: App>(
+    instance: &Instance,
+    typed: TypedArgs<'_>,
+) -> Result<Running, NotStarted> {
+    let (reader, writer) = io::pipe().map_err(NotStarted::Unspawnable)?;
+    let mut command = Command::new(std::env::current_exe().map_err(NotStarted::Unspawnable)?);
+    command
+        .arg(DAEMON_VERB)
+        .arg("--startup-lock")
+        .arg(instance.lock_file())
+        .args(typed.argv::<TApp>())
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::null());
+    detach(&mut command);
+    let child = {
+        let _parent_stdio = IsolateParentStdio::enter().map_err(NotStarted::Unspawnable)?;
+        command.spawn().map_err(NotStarted::Unspawnable)?
+    };
+    // The parent's copy of the writer would hide EOF if the child exited.
+    drop(command);
+    let pid = Pid(child.id());
     debug!(daemon = %pid, "spawned the daemon");
-    if wait_until_held(instance) {
-        Ok(Running::Started(pid))
-    } else {
-        debug!(daemon = %pid, timeout = ?START_TIMEOUT, "the daemon never took the lock");
-        Err(NotStarted::Silent(pid))
+    match startup_reply(reader, pid)? {
+        Startup::Acquired => Ok(Running::Started(pid)),
+        Startup::AlreadyRunning => owner(instance)?
+            .map(Running::Adopted)
+            .ok_or(NotStarted::NoOwner),
+        Startup::Failed(error) => Err(NotStarted::Failed(error)),
     }
 }
 
-/// Spawn this binary as its hidden `daemon` verb, detached. Stdio goes to /dev/null, so
-/// `--log-level` is not passed through.
-fn spawn_daemon<TApp: App>(typed: TypedArgs<'_>) -> io::Result<Pid> {
-    let exe = std::env::current_exe()?;
-    let mut command = Command::new(exe);
-    command
-        .arg(DAEMON_VERB)
-        .args(typed.argv::<TApp>())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    detach(&mut command);
-    let _parent_stdio = IsolateParentStdio::enter()?;
-    let child = command.spawn()?;
-    Ok(Pid(child.id()))
+fn startup_reply(reader: io::PipeReader, pid: Pid) -> Result<Startup, NotStarted> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut line = String::new();
+            let result = BufReader::new(reader)
+                .read_line(&mut line)
+                .and_then(|size| {
+                    if size == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "the daemon exited before reporting startup",
+                        ));
+                    }
+                    serde_json::from_str(&line).map_err(io::Error::other)
+                });
+            let _ = tx.send(result);
+        })
+        .map_err(NotStarted::Reply)?;
+    rx.recv_timeout(START_TIMEOUT)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => NotStarted::TimedOut(pid),
+            mpsc::RecvTimeoutError::Disconnected => NotStarted::Reply(io::Error::other(error)),
+        })?
+        .map_err(NotStarted::Reply)
 }
 
 #[cfg(unix)]
@@ -260,24 +296,6 @@ fn detach(command: &mut Command) -> &mut Command {
     command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
 }
 
-/// Poll until something holds the lock, up to [`START_TIMEOUT`]. Flock reports a release,
-/// not an acquire, so this is the one direction that has no edge.
-fn wait_until_held(instance: &Instance) -> bool {
-    let deadline = Instant::now() + START_TIMEOUT;
-    loop {
-        if !matches!(
-            freddie_single_instance::holder_at(instance.lock_file()),
-            Ok(Held::Free)
-        ) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(POLL);
-    }
-}
-
 fn report(instance: &Instance, running: Result<Running, NotStarted>) -> ExitCode {
     match running {
         Ok(Running::Started(pid)) => {
@@ -286,13 +304,6 @@ fn report(instance: &Instance, running: Result<Running, NotStarted>) -> ExitCode
         }
         Ok(Running::Adopted(pid)) => {
             info!("{} is already running (pid {pid})", instance.display_name());
-            ExitCode::SUCCESS
-        }
-        Ok(Running::AdoptedUnnamed) => {
-            info!(
-                "{} is already running (it has not recorded its pid yet)",
-                instance.display_name()
-            );
             ExitCode::SUCCESS
         }
         Err(failure) => {
@@ -579,20 +590,6 @@ const fn broke(failed: bool) -> ControlFlow<()> {
         ControlFlow::Break(())
     } else {
         ControlFlow::Continue(())
-    }
-}
-
-/// Find the daemon, waiting out [`Held::Unnamed`]. The lock is held throughout that window,
-/// so flock has nothing to report.
-fn find_daemon(instance: &Instance) -> Result<Target, LockError> {
-    let deadline = Instant::now() + PID_TIMEOUT;
-    loop {
-        match freddie_single_instance::holder_at(instance.lock_file())? {
-            Held::Free => return Ok(Target::NotRunning),
-            Held::By(pid) => return Ok(Target::Running(pid)),
-            Held::Unnamed if Instant::now() >= deadline => return Ok(Target::Anonymous),
-            Held::Unnamed => std::thread::sleep(POLL),
-        }
     }
 }
 
