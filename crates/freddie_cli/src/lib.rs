@@ -37,6 +37,9 @@ pub trait App {
     /// Separate from `Id` so verbs that only find a daemon refuse the flags that configure one.
     type DaemonArgs: clap::Args + fmt::Debug;
 
+    /// What the program gives its daemon that is not on the command line. `()` if nothing.
+    type Context;
+
     /// The binary name, which is what the log directory is called.
     const NAME: &'static str;
 
@@ -52,7 +55,7 @@ pub trait App {
     fn instance(id: &Self::Id) -> Result<Instance, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Be the daemon. Called with the lock held and logging initialized. Returning drops the lock.
-    fn run_daemon(id: &Self::Id, args: &Self::DaemonArgs);
+    fn run_daemon(context: Self::Context, id: &Self::Id, args: &Self::DaemonArgs);
 
     /// Wait for the application to be ready after acquisition or adoption.
     /// By default, ownership alone is sufficient.
@@ -98,7 +101,11 @@ pub fn init_client_logging(instance: &Instance) {
 /// Takes the whole `ArgMatches` because verbs that spawn a daemon re-emit the flags this
 /// invocation typed.
 #[must_use]
-pub fn run_lifecycle_verb<TApp: App>(verb: Verb<TApp>, matches: &ArgMatches) -> ExitCode {
+pub fn run_lifecycle_verb<TApp: App>(
+    verb: Verb<TApp>,
+    matches: &ArgMatches,
+    context: TApp::Context,
+) -> ExitCode {
     let instance = match TApp::instance(verb.id()) {
         Ok(instance) => instance,
         Err(e) if matches!(&verb, Verb::Daemon(args) if args.startup_lock.is_some()) => {
@@ -111,10 +118,15 @@ pub fn run_lifecycle_verb<TApp: App>(verb: Verb<TApp>, matches: &ArgMatches) -> 
     };
 
     logging::init(&instance, verb.terminal());
-    run_verb_on::<TApp>(verb, &instance, TypedArgs::of(matches))
+    run_verb_on::<TApp>(verb, &instance, TypedArgs::of(matches), context)
 }
 
-fn run_verb_on<TApp: App>(verb: Verb<TApp>, instance: &Instance, typed: TypedArgs<'_>) -> ExitCode {
+fn run_verb_on<TApp: App>(
+    verb: Verb<TApp>,
+    instance: &Instance,
+    typed: TypedArgs<'_>,
+    context: TApp::Context,
+) -> ExitCode {
     match verb {
         Verb::Start(_) => client::start::<TApp>(instance, typed),
         Verb::Restart(args) => client::restart::<TApp>(instance, args.force, typed),
@@ -128,7 +140,7 @@ fn run_verb_on<TApp: App>(verb: Verb<TApp>, instance: &Instance, typed: TypedArg
             },
         ),
         Verb::Stop(args) => client::stop::<TApp>(instance, args.force),
-        Verb::Daemon(args) => daemon::run_in_foreground::<TApp>(instance, &args),
+        Verb::Daemon(args) => daemon::run_in_foreground::<TApp>(instance, &args, context),
     }
 }
 
