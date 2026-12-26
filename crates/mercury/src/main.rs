@@ -39,6 +39,7 @@ impl App for Mercury {
     // One mercury per machine, so no instance id.
     type Id = NoArgs;
     type DaemonArgs = MercuryArgs;
+    type Context = ();
 
     const NAME: &'static str = "mercury";
 
@@ -46,7 +47,7 @@ impl App for Mercury {
         Ok(Instance::global(Self::NAME)?)
     }
 
-    fn run_daemon(_: &NoArgs, args: &MercuryArgs) {
+    fn run_daemon((): (), _: &NoArgs, args: &MercuryArgs) {
         daemon::run(args.port);
     }
 }
@@ -60,13 +61,14 @@ fn main() -> ExitCode {
 
     match cli.verb {
         Some(MercuryVerb::Lifecycle(verb)) => {
-            freddie_cli::run_lifecycle_verb::<Mercury>(verb, &matches)
+            freddie_cli::run_lifecycle_verb::<Mercury>(verb, &matches, ())
         }
         Some(MercuryVerb::Agent(launch_agent::MercuryVerb::Install)) => launch_agent::install(),
         Some(MercuryVerb::Agent(launch_agent::MercuryVerb::Uninstall)) => launch_agent::uninstall(),
         None => freddie_cli::run_lifecycle_verb::<Mercury>(
             freddie_cli::verb_for_bare_invocation::<Mercury>(),
             &matches,
+            (),
         ),
     }
 }
