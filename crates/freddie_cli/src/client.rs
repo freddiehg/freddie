@@ -727,13 +727,14 @@ mod tests {
     impl App for Silent {
         type Id = crate::NoArgs;
         type DaemonArgs = crate::NoArgs;
+        type Context = ();
         const NAME: &'static str = "silent";
         fn instance(
             _: &crate::NoArgs,
         ) -> Result<Instance, Box<dyn std::error::Error + Send + Sync>> {
             Ok(Instance::global(Self::NAME)?)
         }
-        fn run_daemon(_: &crate::NoArgs, _: &crate::NoArgs) {}
+        fn run_daemon((): (), _: &crate::NoArgs, _: &crate::NoArgs) {}
     }
 
     #[cfg(windows)]
@@ -743,13 +744,14 @@ mod tests {
     impl App for Posts {
         type Id = crate::NoArgs;
         type DaemonArgs = crate::NoArgs;
+        type Context = ();
         const NAME: &'static str = "posts";
         fn instance(
             _: &crate::NoArgs,
         ) -> Result<Instance, Box<dyn std::error::Error + Send + Sync>> {
             Ok(Instance::global(Self::NAME)?)
         }
-        fn run_daemon(_: &crate::NoArgs, _: &crate::NoArgs) {}
+        fn run_daemon((): (), _: &crate::NoArgs, _: &crate::NoArgs) {}
         #[cfg(windows)]
         fn ask_to_quit(_: &Instance) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
@@ -763,13 +765,14 @@ mod tests {
     impl App for Fails {
         type Id = crate::NoArgs;
         type DaemonArgs = crate::NoArgs;
+        type Context = ();
         const NAME: &'static str = "fails";
         fn instance(
             _: &crate::NoArgs,
         ) -> Result<Instance, Box<dyn std::error::Error + Send + Sync>> {
             Ok(Instance::global(Self::NAME)?)
         }
-        fn run_daemon(_: &crate::NoArgs, _: &crate::NoArgs) {}
+        fn run_daemon((): (), _: &crate::NoArgs, _: &crate::NoArgs) {}
         #[cfg(windows)]
         fn ask_to_quit(_: &Instance) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Err("no port".into())

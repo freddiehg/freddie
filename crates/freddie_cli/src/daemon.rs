@@ -28,6 +28,7 @@ impl Startup {
 pub(crate) fn run_in_foreground<TApp: App>(
     instance: &Instance,
     args: &DaemonVerbArgs<TApp::Id, TApp::DaemonArgs>,
+    context: TApp::Context,
 ) -> ExitCode {
     info!(path = %instance.log_file().display(), "logging");
     let path = instance.lock_file();
@@ -57,7 +58,7 @@ pub(crate) fn run_in_foreground<TApp: App>(
     }
     match claim {
         Ok(_held) => {
-            TApp::run_daemon(&args.id, &args.app);
+            TApp::run_daemon(context, &args.id, &args.app);
             ExitCode::SUCCESS
         }
         Err(LockError::AlreadyRunning(_)) => {
