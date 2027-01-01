@@ -119,9 +119,9 @@ The event socket reaches a running daemon without touching the process: connect 
 
 ## Logs
 
-mercury writes its tracing output to `~/Library/Logs/mercury/mercury.log`, always, appending across runs. Read that file to debug a run.
+Mercury appends tracing output across runs to `~/Library/Logs/mercury/mercury.log`. `FREDDIE_LOG_MAX_BYTES` sets the limit per log in bytes. Mercury defaults to 10,000,000 bytes. Clients use the running daemon's limit. The writer retains up to half that limit in recent complete records when it needs room for a new one.
 
-The file always records down to `debug`, whatever the terminal is set to, so a run is always reconstructable afterwards. Every line is one flat JSON object: `pid`, `timestamp`, `level`, `target`, and the record's own fields (`message` and whatever the call site logged) beside them, in the order they were logged. So `jq` reads it, and `mercury logs` renders it rather than parsing text.
+Mercury records through `debug` regardless of the terminal filter. Every line is one flat JSON object with `pid`, `timestamp`, `level`, `target`, and the record's own fields in the order they were logged. Both `jq` and `mercury logs` can read the file.
 
 It holds one record per dispatched event, carrying the event, the effects it produced, and the resulting state, plus each key emitted, each app foregrounded, and the raw frontmost-app changes `freddie_app_nav` observed.
 
@@ -133,7 +133,7 @@ Every record carries the pid of the process that wrote it, because a client verb
 
 ## Nothing is printed
 
-`println!`, `eprintln!`, `print!`, `eprint!`, and `dbg!` do not appear in this codebase, and a new one is a mistake. Everything mercury says goes through `tracing`, so the log file is the whole record of a run rather than the part that did not go to a terminal. The terminal is a `tracing_subscriber` layer exactly as the file is.
+`println!`, `eprintln!`, `print!`, `eprint!`, and `dbg!` do not appear in this codebase, and a new one is a mistake. Mercury sends output through `tracing`. The terminal and the log file each have a `tracing_subscriber` layer.
 
 A client verb's level is its audience:
 

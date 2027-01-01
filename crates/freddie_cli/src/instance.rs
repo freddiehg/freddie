@@ -65,9 +65,6 @@ impl Instance {
     }
 
     /// The directory this daemon's log goes in, one per app.
-    ///
-    /// Split from the file name because `tracing_appender` takes them that way, and the
-    /// directory has to exist before the file is opened.
     #[must_use]
     pub fn log_dir(&self) -> &Path {
         &self.log_dir

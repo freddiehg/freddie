@@ -1,9 +1,7 @@
 //! The client lifecycle verbs.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::fmt;
-use std::fs::File;
 use std::io;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::ops::ControlFlow;
@@ -17,6 +15,7 @@ use freddie_single_instance::{Held, LockError, Pid};
 use tracing::{Level, debug, info, warn};
 
 use crate::daemon::Startup;
+use crate::log_file::{LogCursor, read_log};
 use crate::stdio_inherit::IsolateParentStdio;
 use crate::{App, DAEMON_VERB, Instance, TypedArgs};
 
@@ -368,8 +367,6 @@ pub(crate) fn status(instance: &Instance) -> ExitCode {
     }
 }
 
-const BACKLOG_LINES: usize = 50;
-
 /// How long to wait before looking for more once a read has come up empty.
 /// A poll: no platform reports a regular file growing through a readiness primitive.
 const IDLE: Duration = Duration::from_millis(200);
@@ -500,9 +497,7 @@ fn as_text(value: &serde_json::Value) -> Cow<'_, str> {
     }
 }
 
-/// Follow the log file. Stdout is piped so each line can be dropped or shown. Stderr and
-/// the process group are inherited so Ctrl-C reaches it. Lines go to stdout rather than
-/// through tracing, which would write them back into the file being followed.
+/// Lines go directly to stdout because tracing would append them to this same file.
 pub(crate) fn logs(instance: &Instance, view: LogsView) -> ExitCode {
     let path = instance.log_file();
     info!("{}: following {}", instance.display_name(), path.display());
@@ -526,40 +521,18 @@ pub(crate) fn logs(instance: &Instance, view: LogsView) -> ExitCode {
     }
 }
 
-/// Show `path`'s last [`BACKLOG_LINES`] records, then whatever is appended. The file is
-/// opened once: `tracing_appender::rolling::never` never rotates it.
+/// Show the recent records in `path`, then whatever is appended.
 fn follow(path: &Path, view: &LogsView, color: bool, out: &mut impl Write) -> io::Result<()> {
-    let mut reader = BufReader::new(File::open(path)?);
-
-    // The backlog, kept in a ring so the whole file is never held: a daemon appends to its log for
-    // as long as it runs, and there is no bound on that.
-    let mut backlog: VecDeque<String> = VecDeque::with_capacity(BACKLOG_LINES);
-    let mut line = String::new();
-    while reader.read_line(&mut line)? != 0 {
-        if line.ends_with('\n') {
-            if backlog.len() == BACKLOG_LINES {
-                backlog.pop_front();
-            }
-            backlog.push_back(std::mem::take(&mut line));
-        }
-        // A trailing line with no newline is a partial record at EOF, left in `line` to finish as
-        // the daemon writes the rest below.
-    }
-    for record in &backlog {
-        if show_record(out, record, view, color).is_break() {
-            return Ok(());
-        }
-    }
-
-    // Then whatever arrives, a record at a time, waiting when the file has not grown.
+    let mut cursor = LogCursor::default();
     loop {
-        if reader.read_line(&mut line)? != 0 && line.ends_with('\n') {
-            if show_record(out, &line, view, color).is_break() {
+        let batch = read_log(&mut cursor, path)?;
+        if batch.is_empty() {
+            std::thread::sleep(IDLE);
+        }
+        for line in batch.lines() {
+            if show_record(out, line, view, color).is_break() {
                 return Ok(());
             }
-            line.clear();
-        } else {
-            std::thread::sleep(IDLE);
         }
     }
 }

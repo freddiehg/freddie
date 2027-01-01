@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use freddie_single_instance::LockError;
 use tracing::{error, info};
 
+use crate::log_file::{claim_daemon, log_file};
 use crate::verb::DaemonVerbArgs;
 use crate::{App, Instance};
 
@@ -44,7 +45,7 @@ pub(crate) fn run_in_foreground<TApp: App>(
         let _ = Startup::Failed(message).send();
         return ExitCode::FAILURE;
     }
-    let claim = freddie_single_instance::acquire_at(path);
+    let claim = claim_daemon(&log_file(instance));
     if args.startup_lock.is_some() {
         let reply = match &claim {
             Ok(_) => Startup::Acquired,
