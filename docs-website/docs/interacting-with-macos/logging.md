@@ -5,7 +5,11 @@ sidebar_position: 8
 
 # Logging
 
-`mercury` writes to `~/Library/Logs/mercury/mercury.log`, always, appending across runs, and always down to `debug` whatever the terminal was asked for. One record per dispatched event carries the event, the effects it produced, and the resulting state, so a run is reconstructable afterwards.
+`mercury` appends records through `debug` to `~/Library/Logs/mercury/mercury.log` across runs. Each dispatch record contains the event, its effects and the resulting state.
+
+`FREDDIE_LOG_MAX_BYTES` sets the size limit per log in bytes. A decimal integer from `1` through `18446744073709551615` is valid. An unset or invalid value uses the default of 10,000,000 bytes. For example, `FREDDIE_LOG_MAX_BYTES=20000000 mercury restart` sets a 20 MB limit. While the daemon runs, all clients use its limit. Without a running daemon, each command uses its own environment.
+
+When the next record would exceed the limit, the writer retains the most recent complete records that fit alongside it, up to half the limit. The writer skips individual records larger than the limit. `mercury logs` continues following the file as older records expire.
 
 ```bash
 mercury logs                 # records at info and above
@@ -16,7 +20,7 @@ Every record carries the pid of the process that wrote it, because a client verb
 
 ## Nothing is printed
 
-`println!`, `eprintln!`, `print!`, `eprint!`, and `dbg!` do not appear in this codebase. Everything `mercury` says goes through `tracing`, so the log file is the whole record of a run rather than the part that did not go to a terminal. The terminal is a `tracing_subscriber` layer exactly as the file is.
+`mercury` sends output through `tracing`. The terminal and the log file each have a `tracing_subscriber` layer.
 
 A client verb's level is its audience:
 

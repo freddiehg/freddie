@@ -27,9 +27,8 @@ impl<TApp: App> Verb<TApp> {
     pub(crate) const fn terminal(&self) -> Terminal {
         match self {
             Self::Daemon(_) => Terminal::Daemon,
-            Self::Start(_) | Self::Restart(_) | Self::Status(_) | Self::Logs(_) | Self::Stop(_) => {
-                Terminal::Client
-            }
+            Self::Logs(_) => Terminal::Logs,
+            Self::Start(_) | Self::Restart(_) | Self::Status(_) | Self::Stop(_) => Terminal::Client,
         }
     }
 

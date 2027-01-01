@@ -12,6 +12,7 @@ use clap::{ArgMatches, Args as _, Command, FromArgMatches as _};
 mod client;
 mod daemon;
 mod instance;
+mod log_file;
 mod logging;
 mod stdio_inherit;
 mod verb;

@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use tracing::{Level, warn};
 
 use crate::Instance;
+use crate::log_file::{append_log, log_file};
 use tracing_subscriber::filter::{self, LevelFilter};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -18,8 +19,11 @@ use tracing_subscriber::{EnvFilter, Layer, fmt};
 /// Terminal filter when [`LOG_LEVEL`] is unset. Shared with `logs`.
 pub(crate) const DEFAULT_LOG_LEVEL: &str = "info";
 
-fn file_level(instance: &Instance) -> LevelFilter {
-    LevelFilter::from_level(instance.file_level)
+fn file_level(instance: &Instance, terminal: Terminal) -> LevelFilter {
+    match terminal {
+        Terminal::Logs => LevelFilter::OFF,
+        Terminal::Client | Terminal::Daemon => LevelFilter::from_level(instance.file_level),
+    }
 }
 
 /// Writer wrapper that stamps each record with this process's pid and rewrites `target`
@@ -135,13 +139,17 @@ fn stamp() -> &'static str {
 /// A daemon reads [`LOG_LEVEL`] as a `tracing_subscriber` filter string. A value that
 /// does not parse falls back to [`DEFAULT_LOG_LEVEL`].
 pub(crate) fn init(instance: &Instance, terminal: Terminal) {
-    let dir = instance.log_dir();
-    // No subscriber yet; a setup failure is logged after `init` below.
     let mut setup = Vec::new();
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        setup.push(format!("could not create {}: {e}", dir.display()));
+    let log = log_file(instance);
+    if !matches!(terminal, Terminal::Logs) {
+        let dir = instance.log_dir();
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            setup.push(format!("could not create {}: {e}", dir.display()));
+        }
+        if let Err(e) = append_log(&log, &[]) {
+            setup.push(format!("could not open {}: {e}", log.path.display()));
+        }
     }
-
     let file = fmt::layer()
         .json()
         // Flat object: event fields sit beside `timestamp` and `target`, not nested under `fields`.
@@ -149,11 +157,11 @@ pub(crate) fn init(instance: &Instance, terminal: Terminal) {
         .with_current_span(false)
         .with_span_list(false)
         .with_writer(WithPid {
-            inner: tracing_appender::rolling::never(dir, instance.log_file_name()),
+            inner: log,
             target: instance.tracing_target().to_owned(),
         })
         .with_ansi(false)
-        .with_filter(file_level(instance));
+        .with_filter(file_level(instance, terminal));
 
     let registry = tracing_subscriber::registry().with(file);
     match terminal {
@@ -170,7 +178,7 @@ pub(crate) fn init(instance: &Instance, terminal: Terminal) {
                 .with(fmt::layer().with_writer(io::stderr).with_filter(filter))
                 .init();
         }
-        Terminal::Client => registry.with(client_terminal()).init(),
+        Terminal::Client | Terminal::Logs => registry.with(client_terminal()).init(),
     }
 
     for problem in setup {
@@ -205,16 +213,18 @@ fn log_panics() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Level, LevelFilter, PidStamped, WithPid, file_level};
+    use super::{Level, LevelFilter, PidStamped, Terminal, WithPid, file_level};
     use crate::{Instance, with_file_level};
     use std::io::Write;
 
     #[test]
     fn the_client_and_daemon_use_the_instances_file_level() {
         let instance = Instance::global("testapp").expect("the test has a home directory");
-        assert_eq!(file_level(&instance), LevelFilter::DEBUG);
+        assert_eq!(file_level(&instance, Terminal::Daemon), LevelFilter::DEBUG);
         let instance = with_file_level(instance, Level::INFO);
-        assert_eq!(file_level(&instance), LevelFilter::INFO);
+        assert_eq!(file_level(&instance, Terminal::Daemon), LevelFilter::INFO);
+        assert_eq!(file_level(&instance, Terminal::Client), LevelFilter::INFO);
+        assert_eq!(file_level(&instance, Terminal::Logs), LevelFilter::OFF);
     }
 
     #[test]
@@ -332,6 +342,8 @@ pub(crate) enum Terminal {
     Daemon,
     /// `INFO` to stdout, `WARN` and above to stderr, bare message only.
     Client,
+    /// Following the log must not displace records from it.
+    Logs,
 }
 
 /// Client terminal: no timestamp/level/target, so `status` stays pipeline-usable.
