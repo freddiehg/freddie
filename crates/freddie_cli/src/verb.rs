@@ -97,7 +97,7 @@ pub struct IdArgs<I: clap::Args> {
 pub struct LogsArgs<I: clap::Args> {
     /// Least severe records to show: `error`, `warn`, `info`, `debug`, or `trace`.
     ///
-    /// The file always records `debug`. This only filters the terminal.
+    /// This filters records already in the file.
     #[arg(long, default_value = crate::logging::DEFAULT_LOG_LEVEL)]
     pub level: tracing::Level,
 

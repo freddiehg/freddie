@@ -16,7 +16,7 @@ mod logging;
 mod stdio_inherit;
 mod verb;
 
-pub use instance::{Instance, NoUserDir};
+pub use instance::{Instance, NoUserDir, with_file_level};
 pub use logging::LOG_LEVEL;
 pub use verb::{DaemonVerbArgs, IdArgs, LogsArgs, RestartArgs, StartArgs, StopArgs, Verb};
 

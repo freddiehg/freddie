@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use tracing::Level;
 
 /// One daemon: `slug` names its lock and log files; `display_name` is what the person typed.
 #[derive(Clone, Debug)]
@@ -11,9 +12,18 @@ pub struct Instance {
     /// Written as the log record's `target` on the app crate's records, so `logs` and
     /// `LOG_LEVEL` name the app.
     tracing_target: String,
+    pub(crate) file_level: Level,
     lock_file: PathBuf,
     log_dir: PathBuf,
     log_file_name: String,
+}
+
+/// The log records through `DEBUG` by default. This setting leaves the
+/// terminal filter unchanged.
+#[must_use]
+pub fn with_file_level(mut instance: Instance, level: Level) -> Instance {
+    instance.file_level = level;
+    instance
 }
 
 impl Instance {
@@ -43,6 +53,7 @@ impl Instance {
             log_file_name: format!("{slug}.log"),
             display_name: display_name.into(),
             tracing_target: app.to_owned(),
+            file_level: Level::DEBUG,
             slug,
         })
     }

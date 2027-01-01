@@ -1,4 +1,4 @@
-//! Tracing for a daemon: a log file at [`FILE_LEVEL`], and a terminal filtered by [`LOG_LEVEL`].
+//! Each daemon has a file filter independent of its [`LOG_LEVEL`] terminal filter.
 //!
 //! One file per daemon. Every record is stamped with the pid of the process that wrote it.
 
@@ -18,8 +18,9 @@ use tracing_subscriber::{EnvFilter, Layer, fmt};
 /// Terminal filter when [`LOG_LEVEL`] is unset. Shared with `logs`.
 pub(crate) const DEFAULT_LOG_LEVEL: &str = "info";
 
-/// What the log file records. Independent of the terminal filter.
-const FILE_LEVEL: LevelFilter = LevelFilter::DEBUG;
+fn file_level(instance: &Instance) -> LevelFilter {
+    LevelFilter::from_level(instance.file_level)
+}
 
 /// Writer wrapper that stamps each record with this process's pid and rewrites `target`
 /// to the app name. Tracing's `target:` is a compile-time callsite string, so a library
@@ -152,7 +153,7 @@ pub(crate) fn init(instance: &Instance, terminal: Terminal) {
             target: instance.tracing_target().to_owned(),
         })
         .with_ansi(false)
-        .with_filter(FILE_LEVEL);
+        .with_filter(file_level(instance));
 
     let registry = tracing_subscriber::registry().with(file);
     match terminal {
@@ -204,8 +205,17 @@ fn log_panics() {
 
 #[cfg(test)]
 mod tests {
-    use super::{PidStamped, WithPid};
+    use super::{Level, LevelFilter, PidStamped, WithPid, file_level};
+    use crate::{Instance, with_file_level};
     use std::io::Write;
+
+    #[test]
+    fn the_client_and_daemon_use_the_instances_file_level() {
+        let instance = Instance::global("testapp").expect("the test has a home directory");
+        assert_eq!(file_level(&instance), LevelFilter::DEBUG);
+        let instance = with_file_level(instance, Level::INFO);
+        assert_eq!(file_level(&instance), LevelFilter::INFO);
+    }
 
     #[test]
     fn the_file_layer_writes_a_flat_record_in_logged_order() {
